@@ -1,0 +1,84 @@
+services:
+  app:
+    image: "${MAGISTER_IMAGE:-magister-mcp:local}"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    ports:
+      - "0.0.0.0:8787:8787"
+    environment:
+      MAGISTER_SCHOOL: "${MAGISTER_SCHOOL:-}"
+      MAGISTER_USERNAME: "${MAGISTER_USERNAME:-}"
+      MAGISTER_PASSWORD: "${MAGISTER_PASSWORD:-}"
+      MAGISTER_TOTP_SECRET: "${MAGISTER_TOTP_SECRET:-}"
+      MAGISTER_STATE_DIR: /data
+      MAGISTER_ADMIN_HOST: "0.0.0.0"
+      MAGISTER_ADMIN_PASSWORD: "${MAGISTER_ADMIN_PASSWORD:-admin}"
+      MAGISTER_ADMIN_ORIGIN: "${MAGISTER_ADMIN_ORIGIN:-}"
+      MAGISTER_MCP_UDS: /run/magister-mcp/mcp.sock
+      MAGISTER_MCP_ALLOWED_HOSTS: localhost
+      MAGISTER_MCP_SECRET_FILE: /run/magister-mcp/mcp-token
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import os
+          import socket
+          import urllib.parse
+          import urllib.request
+
+          direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          host = urllib.parse.urlsplit(os.environ["MAGISTER_ADMIN_ORIGIN"]).netloc or "127.0.0.1:8787"
+          page = urllib.request.Request("http://127.0.0.1:8787/", headers={"Host": host})
+          direct.open(page, timeout=1).close()
+          with socket.socket(socket.AF_UNIX) as mcp:
+              mcp.settimeout(1)
+              mcp.connect("/run/magister-mcp/mcp.sock")
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+      start_interval: 1s
+    networks: [admin]
+    volumes:
+      - app-state:/data
+      - mcp-socket:/run/magister-mcp
+
+  tunnel-client:
+    image: ghcr.io/openai/tunnel-client:v0.0.21@sha256:983df88cd56d49ae3863ae52b751d106c95aba8a03783c87ac2304b4e0cd154a
+    profiles: [tunnel]
+    depends_on:
+      app:
+        condition: service_healthy
+    user: "10001:10001"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command:
+      - --mcp.server-url=channel=main,url=http://localhost/mcp,unix-socket=/run/magister-mcp/mcp.sock
+    environment:
+      CONTROL_PLANE_TUNNEL_ID: ${CONTROL_PLANE_TUNNEL_ID:-}
+      CONTROL_PLANE_API_KEY: ${CONTROL_PLANE_API_KEY:-}
+      CONTROL_PLANE_POLL_CHANNELS: main
+      MCP_EXTRA_HEADERS: "Authorization: file:/run/magister-mcp/mcp-token"
+      MCP_OAUTH_DISCOVERY: disabled
+      MCP_STARTUP_WAIT_TIMEOUT: 15s
+      HEALTH_LISTEN_ADDR: "127.0.0.1:8080"
+    networks: [tunnel-egress]
+    volumes:
+      - mcp-socket:/run/magister-mcp:ro
+
+networks:
+  admin:
+  tunnel-egress:
+
+volumes:
+  app-state:
+  mcp-socket:

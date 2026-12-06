@@ -1,0 +1,234 @@
+--- a/magister.py
++++ b/magister.py
+@@ -31,6 +31,7 @@
+ from datetime import datetime, timezone, timedelta
+ import json
+ import sys
++import secrets
+ import os
+ import traceback
+ import struct
+@@ -568,22 +569,28 @@
+             return False
+         oidccfg = self.extract_oidc_config(oidcjs.decode('utf-8'))
+ 
++        state = secrets.token_urlsafe(32)
+         params = dict(
+             client_id= oidccfg["client_id"],
+             redirect_uri= oidccfg["redirect_uri"],
+             response_type= oidccfg["response_type"],
+             scope= "openid profile",
+-            state= "11111111111111111111111111111111",
+-            nonce= "11111111111111111111111111111111",
++            state= state,
++            nonce= secrets.token_urlsafe(32),
+             acr_values= oidccfg["acr_values"],
+         )
+ 
+         self.logprint("\n---- auth ----")
+ 
+         # sets the XSRF-TOKEN cookie
+-        sessionurl, html = self.httpredirurl(openidcfg["authorization_endpoint"] + "?" + urllib.parse.urlencode(params))
++        authorization = urllib.parse.urlsplit(openidcfg["authorization_endpoint"])
++        if authorization.query or authorization.fragment:
++            return False
++        sessionurl, html = self.httpredirurl(authorization.geturl() + "?" + urllib.parse.urlencode(params))
+ 
+         self.xsrftoken = self.extractxsrf()
++        if not self.xsrftoken:
++            return False
+         if self.args.verbose and not getattr(self.args, "json", False):
+             print(f"-> xsrf = {self.xsrftoken}")
+ 
+@@ -601,7 +608,7 @@
+ 
+         # extract sessionid from redirect-url
+         qs = sessionurl[sessionurl.find('?')+1:]
+-        sessioninfo = urllib.parse.parse_qs(qs)
++        sessioninfo = urllib.parse.parse_qs(qs, max_num_fields=40)
+ 
+         self.logprint(sessioninfo)
+         self.logprint()
+@@ -614,19 +621,8 @@
+         )
+         r = self.httpreq(f"https://{self.magisterserver}/challenges/current", json.dumps(d))
+ 
+-        def skip_fido_promo(r):
+-            """Skip Magister's passkey promo ("pairfidopromo").
+-
+-            Magister can show it right after the password step or, for accounts
+-            with 2FA, after the soft-token step (#46).
+-            """
+-            if r.get('action') != 'pairfidopromo':
+-                return r
+-            self.logprint("\n---- skip pair-fido promo ----")
+-            # Keep the existing username/password/session fields on `d`.
+-            d["reason"] = "non-user-verifying-platform-authenticator"
+-            d["userVerifyingPlatformAuthenticator"] = None
+-            return self.httpreq(f"https://{self.magisterserver}/challenges/skip-pair-fido-promo", json.dumps(d))
++        if not isinstance(r, dict) or r.get("error") or r.get("action") not in (None, "username"):
++            return False
+ 
+         def select_user(r):
+             """Answer Magister's account selector.
+@@ -638,38 +634,18 @@
+             if r.get('action') != 'userselector':
+                 return r
+ 
+-            users = [u for u in (r.get('users') or []) if isinstance(u, dict)]
+-            wanted = str(getattr(self.args, "username", "") or "").strip().lower()
+-            chosen = next(
+-                (
+-                    u for u in users
+-                    if str(u.get("username", "")).strip().lower() == wanted
+-                ),
+-                None,
+-            )
+-            if chosen is None and users:
+-                chosen = users[0]
+-
+-            if chosen is None:
+-                print(
+-                    "Magister asked to select an account, but returned no user list",
+-                    file=sys.stderr,
+-                )
++            wanted = username.casefold()
++            users = r.get("users")
++            matches = [
++                u.get("id") for u in users
++                if isinstance(u, dict) and isinstance(u.get("username"), str)
++                and u["username"].casefold() == wanted
++            ] if isinstance(users, list) else []
++            if len(matches) != 1 or type(matches[0]) not in (int, str) or not str(matches[0]).strip():
+                 return {"error": "userselector"}
+-
+-            user_id = chosen.get("id")
+-            if user_id in (None, ""):
+-                print(
+-                    "Magister asked to select an account, but returned no account id",
+-                    file=sys.stderr,
+-                )
+-                return {"error": "userselector"}
++            user_id = matches[0]
+ 
+             self.logprint("\n---- select user ----")
+-            self.logprint(
+-                "accounts:", [u.get("username") or "?" for u in users],
+-                "->", chosen.get("username") or "?",
+-            )
+             payload = {
+                 "sessionId": d["sessionId"],
+                 "returnUrl": d["returnUrl"],
+@@ -681,20 +657,6 @@
+                 json.dumps(payload),
+             )
+ 
+-        def resolve_challenges(r):
+-            """Handle intermediate challenges until Magister continues the flow."""
+-            for _ in range(6):
+-                if not isinstance(r, dict):
+-                    return r
+-                action = r.get('action')
+-                if action == 'pairfidopromo':
+-                    r = skip_fido_promo(r)
+-                elif action == 'userselector':
+-                    r = select_user(r)
+-                else:
+-                    return r
+-            return r
+-
+         d["username"] = username
+ 
+         self.logprint("\n---- username ----")
+@@ -703,53 +665,34 @@
+             if not getattr(self.args, "json", False):
+                 print("ERROR '%s'" % r['error'])
+             return False
+-        r = resolve_challenges(r)
++        r = select_user(r)
++        if r.get("error") or r.get("action") not in (None, "password") or r.get("redirectURL"):
++            return False
+ 
+         d["password"] = password
+-        # The web app always sends these two flags. Asking to skip the passkey
+-        # promo up front avoids an extra challenge round-trip.
+-        d["userSkippedFido"] = True
+-        d["userWantsToPairSoftToken"] = False
+-
+         self.logprint("\n---- password ----")
+         r = self.httpreq(f"https://{self.magisterserver}/challenges/password", json.dumps(d))
+ 
+ 
+-        if r.get('action') == "changepassword":
+-            print("ERROR Magister wants you to change your password!!")
+-            return
+-        r = resolve_challenges(r)
+-
+-
+-        if r.get('action') in ('soft-token', 'softtoken'):
+-            totp_secret = getattr(self.args, 'totp_secret', None)
+-            if not totp_secret:
+-                if not getattr(self.args, "json", False):
+-                    print("ERROR: 2FA (TOTP) required but no totp_secret provided")
+-                else:
+-                    print("2FA (TOTP) required but no totp_secret provided", file=sys.stderr)
++        r = select_user(r)
++        if r.get("error"):
++            return False
++        if r.get("action") in ("soft-token", "softtoken"):
++            one_time_code = getattr(self.args, "one_time_code", None)
++            totp_secret = getattr(self.args, "totp_secret", None)
++            if one_time_code is None and not totp_secret:
+                 return False
+-            totp_code = generate_totp(totp_secret)
+-            d["Code"] = totp_code
+-            r = self.httpreq(f"https://{self.magisterserver}/challenges/soft-token", json.dumps(d))
+-            r = resolve_challenges(r)
+-
+-
+-        if not r.get('redirectURL') or r.get('error'):
+-            if r.get('action'):
+-                if not getattr(self.args, "json", False):
+-                    print("'%s' requested -> visit website" % r['action'])
+-                else:
+-                    print("Unhandled login action: '%s'" % r['action'], file=sys.stderr)
++            code = one_time_code() if one_time_code is not None else generate_totp(totp_secret)
++            if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code):
+                 return False
+-            if not getattr(self.args, "json", False):
+-                print("ERROR '%s'" % r.get('error'))
+-            else:
+-                print("Login error: %s" % r.get('error'), file=sys.stderr)
++            d["Code"] = code
++            r = select_user(self.httpreq(f"https://{self.magisterserver}/challenges/soft-token", json.dumps(d)))
++
++        if r.get("error") or r.get("action") not in (None, "redirect") or not r.get("redirectURL"):
+             return False
+ 
+         self.logprint("\n---- callback ----")
+-        url, html = self.httpredirurl(f"https://{self.magisterserver}" + r["redirectURL"])
++        url, html = self.httpredirurl(urllib.parse.urljoin(f"https://{self.magisterserver}/", r["redirectURL"]))
+         if not getattr(self.args, "json", False):
+             print(">>> Redirect URL after login:", url)
+ 
+@@ -760,8 +703,18 @@
+             return False
+         _, qs = url.split('#', 1)
+ 
+-        fragments = urllib.parse.parse_qs(qs)
+-        self.access_token = fragments["access_token"][0]
++        fragments = urllib.parse.parse_qs(qs, max_num_fields=20)
++        states = fragments.get("state", [])
++        tokens = fragments.get("access_token", [])
++        if (
++            fragments.get("error") or len(states) != 1
++            or not hmac.compare_digest(states[0].encode(), state.encode())
++            or len(tokens) != 1 or not tokens[0]
++            or ("token_type" in fragments and [v.lower() for v in fragments["token_type"]] != ["bearer"])
++        ):
++            return False
++        self.login_response = fragments
++        self.access_token = tokens[0]
+         if self.args.verbose and not getattr(self.args, "json", False):
+             print(f" -> access = {self.access_token}")
+ 

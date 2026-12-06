@@ -1,0 +1,47 @@
+[build-system]
+requires = ["uv_build==0.13.10"]
+build-backend = "uv_build"
+
+[project]
+name = "magister-mcp"
+version = "0.1.0"
+description = "Self-hosted, cache-first educational MCP server"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+license = "MIT"
+license-files = ["LICENSE", "src/magister_mcp/_vendor/LICENSE.*"]
+dependencies = [
+    "mcp==2.3.0",
+    "pydantic==2.14.4",
+    "starlette==1.10.0",
+    "uvicorn==0.55.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx==0.29.0",
+    "mypy==2.4.1",
+    "pytest==9.2.0",
+    "ruff==0.17.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+extend-exclude = ["src/magister_mcp/_vendor/magister.py"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.mypy]
+python_version = "3.13"
+check_untyped_defs = true
+warn_unused_ignores = true
+exclude = ["src/magister_mcp/_vendor/magister\\.py"]
+
+[[tool.mypy.overrides]]
+module = "magister_mcp._vendor.magister"
+follow_imports = "skip"

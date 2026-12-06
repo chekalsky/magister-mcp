@@ -1,0 +1,27 @@
+{
+  "retrieved_on": "2026-12-04",
+  "files": {
+    "magister.py": {
+      "repository": "OdynBrouwer/magister-school-integration",
+      "commit": "684bc963896dd91b8245a02b7e657b616582cf98",
+      "path": "custom_components/magister_school/script/magister.py",
+      "sha256": "ca76f0064eaae740ed032308182db6349af8c45a83a9893783707475101161a8",
+      "installed_sha256": "78e1a36ebcbb045bc49244be00a8bb9d54768750f7bd750491ff9adddcfae982"
+    },
+    "LICENSE.odynbrouwer": {
+      "repository": "OdynBrouwer/magister-school-integration",
+      "commit": "684bc963896dd91b8245a02b7e657b616582cf98",
+      "path": "LICENSE",
+      "sha256": "8d2741ee657f8d463f7e1490646c8853fed268370db8d93053cc54544d82fbef"
+    },
+    "LICENSE.magister-tool": {
+      "repository": "nlitsme/magister-tool",
+      "commit": "e66708ce0de86a54e3ddc5eb7ada84b4dddcc3b3",
+      "path": "LICENSE",
+      "sha256": "74f23f287f2dce4cec2efdb744a1fb1a0c67d51eb083c64f10f0879e3aac09e3"
+    }
+  },
+  "patches": [
+    "patches/magister-login.patch"
+  ]
+}
