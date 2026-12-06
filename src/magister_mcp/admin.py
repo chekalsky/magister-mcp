@@ -18,7 +18,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from .core import MAGISTER_CATEGORIES, Store
+from .core import Store
 
 COOKIE = "magister_admin"
 SESSION_SECONDS = 30 * 60
@@ -127,17 +127,22 @@ def _dashboard(store: Store, csrf: str, message: str = "", *, status_code: int =
         columns = []
         fields = [("collect", "Collect into the cache"), ("disclose", "Share over MCP")]
         for field, title in fields:
+            calendar = set(store.calendar_categories) if field == "collect" else set()
             choices = "".join(
                 _checkbox(
                     f"{field}.{student_id}.{category}", _label(category), category in student[field]
                 )
                 for category in store.categories
+                if category not in calendar
             )
-            if field == "collect" and store.categories == MAGISTER_CATEGORIES:
-                choices = _checkbox(
-                    f"collect.{student_id}.calendar",
-                    "Calendar, including lessons, homework and tests",
-                    set(student[field]) == set(MAGISTER_CATEGORIES),
+            if calendar:
+                choices = (
+                    _checkbox(
+                        f"collect.{student_id}.calendar",
+                        "Calendar, including lessons, homework and tests",
+                        calendar <= set(student[field]),
+                    )
+                    + choices
                 )
             columns.append(f"<div><h3>{title}</h3>{choices}</div>")
         scope.append(
@@ -345,8 +350,12 @@ def create_admin_app(
                             if value == "1" and field.startswith(("collect.", "disclose.")):
                                 kind, student, category = field.split(".")
                                 categories = scopes[kind].setdefault(student, set())
-                                if kind == "collect" and category == "calendar":
-                                    categories.update(MAGISTER_CATEGORIES)
+                                if (
+                                    kind == "collect"
+                                    and category == "calendar"
+                                    and store.calendar_categories
+                                ):
+                                    categories.update(store.calendar_categories)
                                 else:
                                     categories.add(category)
                         store.set_policy(

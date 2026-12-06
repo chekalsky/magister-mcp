@@ -30,7 +30,7 @@ Category = Literal[
     "schedule", "homework", "tests", "assignments", "grades", "study_guides", "attendance"
 ]
 Completion = Literal["completed", "incomplete", "unknown"]
-AssignmentStatus = Literal["open", "submitted", "graded"]
+AssignmentStatus = Literal["open", "submitted", "graded", "closed", "unknown"]
 Freshness = Literal["fresh", "stale", "never"]
 ConnectionState = Literal["disabled", "connected", "degraded", "reauthentication_required"]
 Status = Literal[
@@ -118,9 +118,11 @@ class Assignment(DeadlineRecord):
 
 class Grade(Record):
     period: str
-    grade: float
+    grade: float | None
+    mark: str | None = None
     scale_max: float | None
     weight: float | None
+    counts_toward_average: bool | None = None
 
 
 class GradeSummary(BaseModel):
@@ -131,6 +133,7 @@ class GradeSummary(BaseModel):
     included: int
     missing_weight: int
     missing_scale: int
+    non_numeric: int
     incompatible_scale: int
 
 

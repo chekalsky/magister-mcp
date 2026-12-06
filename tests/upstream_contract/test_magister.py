@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import sys
 from datetime import UTC, date, datetime, timedelta
@@ -13,6 +14,7 @@ from urllib.response import addinfourl
 import pytest
 from starlette.testclient import TestClient
 
+from magister_mcp.admin import create_admin_app
 from magister_mcp.core import Store
 from magister_mcp.magister_auto import Attempt, Credentials, refresh_magister
 from magister_mcp.magister_probe import check
@@ -122,8 +124,8 @@ def test_parent_directory_and_scoped_calendar() -> None:
         == "denied"
     )
     assert (
-        source.snapshot(student, {"grades"}, START, END, collection={student: {"grades"}})[
-            "grades"
+        source.snapshot(student, {"messages"}, START, END, collection={student: {"messages"}})[
+            "messages"
         ].status
         == "unsupported"
     )
@@ -418,6 +420,188 @@ def test_login_downloads_the_calendar_and_preserves_a_narrowed_scope(tmp_path: P
     assert store.list_students()["status"] == "denied"
     assert store.query(chosen, "homework")["status"] == "denied"
     assert not fake.pending
+
+
+def test_optional_magister_categories_reach_mcp_with_independent_scope(tmp_path: Path) -> None:
+    store = Store(tmp_path / "cache.sqlite3", clock=lambda: NOW)
+    session_file = tmp_path / "session.json"
+    credentials = Credentials(SESSION.school, "fixture-parent", "fixture-password", "")
+    fake = ScriptedHTTPS()
+    opener = build_opener(fake, _NoRedirect())
+
+    def refresh():
+        return refresh_magister(
+            store,
+            session_file,
+            credentials,
+            source_factory=lambda session, key: MagisterSource(
+                session, key, opener=opener, clock=lambda: NOW
+            ),
+            login=lambda *args: SESSION,
+        )
+
+    fake.discovery((A,))
+    window = "?van=2026-11-27&tot=2026-12-27"
+    fake.queue("personen/201/afspraken" + window, {"Items": []})
+    fake.queue("personen/201/roosterwijzigingen" + window, {"Items": []})
+    assert refresh() == Attempt("ready", 900)
+    profile = store.admin_state()["students"][0]
+    student = profile["student_id"]
+    assert set(profile["collect"]) == set(profile["disclose"]) == CALENDAR_SCOPE
+    assert store.query(student, "grades")["status"] == "denied"
+    extras = {"assignments", "grades", "study_guides", "attendance"}
+    origin = "http://127.0.0.1:8787"
+    with TestClient(
+        create_admin_app(store, "fixture-admin"),
+        base_url=origin,
+        client=("127.0.0.1", 50000),
+    ) as admin:
+        page = admin.post(
+            "/login", headers={"Origin": origin}, data={"password": "fixture-admin"}
+        ).text
+        fields = {
+            f"{operation}.{student}.{category}": "1"
+            for operation in ("collect", "disclose")
+            for category in extras
+        }
+        assert all(f'name="{name}"' in page for name in fields)
+        csrf = re.findall(r'name="csrf" value="([^"]+)"', page)[0]
+        revision = store.admin_state()["policy_revision"]
+        assert (
+            admin.post(
+                "/policy",
+                headers={"Origin": origin},
+                data={**fields, "csrf": csrf, "revision": str(revision), "retention": "30"},
+            ).status_code
+            == 200
+        )
+    assert store.collection_plan()[3] == {student: extras}
+
+    def queue_extras(grades):
+        fake.discovery((A,))
+        fake.queue(
+            "personen/201/opdrachten",
+            {
+                "Items": [
+                    {
+                        "Id": 501,
+                        "Titel": "Example essay",
+                        "Vak": "History",
+                        "InleverenVoor": "2026-12-06T15:00:00Z",
+                        "IngeleverdOp": "2026-12-03T15:00:00Z",
+                        "Bijlagen": ["PRIVATE-ATTACHMENT"],
+                    }
+                ]
+            },
+        )
+        fake.queue(
+            "personen/201/absenties?van=2026-11-27&tot=2026-12-04",
+            {
+                "Items": [
+                    {
+                        "Id": 601,
+                        "Start": "2026-12-03T08:00:00Z",
+                        "Code": "TL",
+                        "Omschrijving": "PRIVATE-ATTENDANCE-REASON",
+                        "Afspraak": {"Vakken": [{"Naam": "History"}]},
+                    }
+                ]
+            },
+        )
+        fake.queue(
+            "personen/201/aanmeldingen",
+            {
+                "Items": [
+                    {"Id": 701, "Start": "2026-08-01", "Einde": "2027-07-31", "Lesperiode": "2627"}
+                ]
+            },
+        )
+        fake.queue("aanmeldingen/701/cijfers", grades)
+        fake.queue("leerlingen/201/studiewijzers", {"Items": [{"Id": 801}]})
+        fake.queue(
+            "leerlingen/201/studiewijzers/801",
+            {
+                "Titel": "Term guide",
+                "Vak": {"Naam": "History"},
+                "Van": "2026-09-01",
+                "TotEnMet": "2027-01-20",
+                "Onderdelen": {
+                    "Items": [
+                        {
+                            "Titel": "Chapter 1",
+                            "Omschrijving": "<p>Read pages 1–3</p><script>PRIVATE-SCRIPT</script>",
+                            "Bijlagen": ["PRIVATE-ATTACHMENT"],
+                        }
+                    ]
+                },
+            },
+        )
+
+    column = {"naam": "ge101", "weegfactor": 2, "periode": {"code": "per1"}}
+    grades = [
+        {"id": 900, "ingevoerdOp": "2026-10-15T10:00:00Z", "waarde": "8,0", "kolom": column},
+        {"id": 901, "ingevoerdOp": "2026-11-15T10:00:00Z", "waarde": "7,5", "kolom": column},
+        {
+            "id": 902,
+            "ingevoerdOp": "2026-12-03T10:00:00Z",
+            "waarde": "V",
+            "cijferGetal": 0,
+            "kolom": column,
+            "teltMee": False,
+        },
+    ]
+    queue_extras({"items": grades})
+    assert refresh() == Attempt("ready", 900)
+    assert not fake.pending
+    assert store.query(student, "schedule")["status"] == "denied"
+    assert (
+        next(
+            row["record_count"]
+            for row in store.admin_state()["sections"]
+            if row["category"] == "grades"
+        )
+        == 2
+    )
+
+    bearer = "invented-mcp-bearer-for-contract-test"
+    with TestClient(create_mcp_app(store, bearer, allowed_hosts=("testserver",))) as client:
+
+        def call(name):
+            response = client.post(
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {bearer}",
+                    "Accept": "application/json, text/event-stream",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": {"student_id": student}},
+                },
+            )
+            result = response.json()["result"]["structuredContent"]
+            assert "PRIVATE-" not in json.dumps(result)
+            return result
+
+        assert call("get_assignments")["data"][0]["status"] == "submitted"
+        assert call("get_attendance")["data"][0]["status"] == "late"
+        assert call("get_study_guides")["data"][0]["description"] == "Chapter 1 Read pages 1–3"
+        numeric, qualitative = call("get_grades")["data"]
+        assert (numeric["grade"], numeric["weight"], numeric["scale_max"]) == (7.5, 2, None)
+        assert (qualitative["grade"], qualitative["mark"], qualitative["weight"]) == (None, "V", 2)
+        assert qualitative["counts_toward_average"] is False
+        summary = call("get_grade_summary")["data"][0]
+        assert (summary["grade"], summary["non_numeric"], summary["missing_scale"]) == (None, 1, 2)
+
+        queue_extras({"items": [], "totalCount": len(grades)})
+        assert refresh() == Attempt("ready", 900)
+        assert not fake.pending
+        retained = call("get_grades")
+        assert retained["status"] == "partial" and retained["data"] == [numeric, qualitative]
+
+        store.set_policy({student: extras}, {student: extras - {"grades"}}, 30)
+        assert call("get_grades")["status"] == "denied"
 
 
 def test_revoking_collection_during_the_first_request_prevents_followup_and_promotion(

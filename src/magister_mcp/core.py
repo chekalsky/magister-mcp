@@ -34,7 +34,8 @@ MAX_AGE_SECONDS = 86_400
 MAX_PAGE_SIZE = 200
 MAX_PAGE_BYTES = 48_000
 MAX_DATE_DAYS = 31
-MAGISTER_CATEGORIES = ("schedule", "homework", "tests")
+CALENDAR_CATEGORIES = ("schedule", "homework", "tests")
+ASSIGNMENT_STATUSES = ("open", "submitted", "graded", "closed", "unknown")
 CATEGORY_FIELDS = {
     "schedule": ("starts_at", "ends_at", "title", "status"),
     "homework": ("due_at", "title", "completed"),
@@ -149,6 +150,7 @@ class Snapshot:
     status: SectionStatus
     records: Sequence[Record] = ()
     retry_after_seconds: int | None = None
+    coverage: tuple[date, date] | None = None
 
 
 @dataclass(frozen=True)
@@ -216,11 +218,12 @@ class Store:
         path: Path,
         *,
         clock: Callable[[], datetime] = _now,
-        categories: tuple[str, ...] = MAGISTER_CATEGORIES,
+        categories: tuple[str, ...] | None = None,
     ):
         self.path = path
         self.clock = clock
-        self.categories = categories
+        self.categories = CATEGORIES if categories is None else categories
+        self.calendar_categories = CALENDAR_CATEGORIES if categories is None else ()
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -328,9 +331,14 @@ class Store:
                 and (account_changed or (previous_account is None and not existing))
             )
             if enroll:
+                # Keep independent sources opt-in for both collection and sharing.
                 db.executemany(
                     "INSERT INTO scope VALUES (?, ?, 1, 1)",
-                    [(student, category) for student in profiles for category in self.categories],
+                    [
+                        (student, category)
+                        for student in profiles
+                        for category in self.calendar_categories or self.categories
+                    ],
                 )
             db.execute(
                 """UPDATE config SET source_state = 'connected', session_valid_until = ?,
@@ -391,8 +399,20 @@ class Store:
                     "SELECT category FROM scope WHERE student_id = ? AND collect = 1", (student_id,)
                 )
             }
+            retained_from = _retention_start(
+                now.astimezone(TIMEZONE).date(), config["retention_days"]
+            )
             for category in approved & snapshots.keys():
-                self._promote(db, student_id, category, start, end, now, snapshots[category])
+                self._promote(
+                    db,
+                    student_id,
+                    category,
+                    start,
+                    end,
+                    now,
+                    snapshots[category],
+                    retained_from=retained_from,
+                )
 
     def finish_refresh(self) -> None:
         now = self.clock()
@@ -503,8 +523,9 @@ class Store:
     ) -> None:
         if not 1 <= retention_days <= 365:
             raise ValueError("Retention must be between 1 and 365 days.")
-        if self.categories == MAGISTER_CATEGORIES and any(
-            categories and categories != set(MAGISTER_CATEGORIES)
+        calendar = set(self.calendar_categories)
+        if any(
+            calendar & categories and not calendar <= categories
             for categories in collection.values()
         ):
             raise ValueError("Magister collects calendar categories together.")
@@ -571,6 +592,8 @@ class Store:
         end: date,
         now: datetime,
         snapshot: Snapshot,
+        *,
+        retained_from: date | None = None,
     ) -> None:
         scope = (student_id, category)
         now_text = _instant(now)
@@ -588,10 +611,20 @@ class Store:
 
         records: dict[str, tuple[str, str]] = {}
         try:
+            if snapshot.coverage is not None:
+                start, end = snapshot.coverage
+            if not start < end:
+                raise ValueError
+            first_retained = max(start, retained_from) if retained_from is not None else start
+            if first_retained >= end:
+                raise ValueError
+            cutoff = first_retained.isoformat()
             if len(snapshot.records) > 400:
                 raise ValueError
             for record in snapshot.records:
                 record_id, day, payload = _normalize(category, record, start, end)
+                if day < cutoff:
+                    continue
                 if record_id in records:
                     raise ValueError
                 records[record_id] = (day, payload)
@@ -601,6 +634,7 @@ class Store:
                 scope,
             )
             return
+        start = first_retained
 
         for existing in db.execute(
             "SELECT id, date, payload FROM records WHERE student_id = ? AND category = ?", scope
@@ -775,10 +809,7 @@ class Store:
                 )
                 or (
                     assignment_status is not None
-                    and (
-                        category != "assignments"
-                        or assignment_status not in ("open", "submitted", "graded")
-                    )
+                    and (category != "assignments" or assignment_status not in ASSIGNMENT_STATUSES)
                 )
             ):
                 return _result("invalid_input", now)
@@ -926,7 +957,11 @@ class Store:
             weighted = [
                 grade
                 for grade in records
-                if grade["weight"] is not None and grade["scale_max"] is not None
+                if grade["grade"] is not None
+                and grade["weight"] is not None
+                and grade["weight"] > 0
+                and grade.get("counts_toward_average") is not False
+                and grade["scale_max"] is not None
             ]
             scales = {grade["scale_max"] for grade in weighted}
             included = weighted if len(scales) == 1 else []
@@ -943,6 +978,7 @@ class Store:
                 "included": len(included),
                 "missing_weight": sum(grade["weight"] is None for grade in records),
                 "missing_scale": sum(grade["scale_max"] is None for grade in records),
+                "non_numeric": sum(grade["grade"] is None for grade in records),
                 "incompatible_scale": len(weighted) - len(included),
             }
             return _result("partial" if status == "partial" else "ok", now, [reported], **meta)
@@ -1071,7 +1107,7 @@ def _normalize(category: str, record: Record, start: date, end: date) -> tuple[s
             allowed[field] = _instant(instant)
     valid_status = {
         "schedule": ("scheduled", "moved", "cancelled"),
-        "assignments": ("open", "submitted", "graded"),
+        "assignments": ASSIGNMENT_STATUSES,
         "attendance": ("present", "late", "absent"),
     }
     if category in valid_status and allowed["status"] not in valid_status[category]:
@@ -1088,11 +1124,23 @@ def _normalize(category: str, record: Record, start: date, end: date) -> tuple[s
             raise ValueError("Invalid school period")
     if category == "grades":
         grade, maximum, weight = allowed["grade"], allowed["scale_max"], allowed["weight"]
-        if not _positive_number(grade, allow_zero=True):
+        mark = record.get("mark")
+        if mark is not None:
+            if not isinstance(mark, str) or not 1 <= len(mark) <= 24:
+                raise ValueError("Invalid grade mark")
+            allowed["mark"] = mark
+        counts = record.get("counts_toward_average")
+        if counts is not None:
+            if not isinstance(counts, bool):
+                raise ValueError("Invalid grade participation")
+            allowed["counts_toward_average"] = counts
+        if (grade is None and mark is None) or (
+            grade is not None and not _positive_number(grade, allow_zero=True)
+        ):
             raise ValueError("Invalid grade")
         if maximum is not None and not _positive_number(maximum):
             raise ValueError("Invalid grade scale")
-        if weight is not None and not _positive_number(weight):
+        if weight is not None and not _positive_number(weight, allow_zero=True):
             raise ValueError("Invalid grade weight")
     return record_id, day, _json(allowed)
 

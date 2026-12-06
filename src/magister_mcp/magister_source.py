@@ -1,7 +1,4 @@
-"""Scoped Magister requests over a provisioned parent session.
-
-This adapter has no application entry point. The current scheduler uses the demo source.
-"""
+"""Bounded read-only Magister requests over a provisioned parent session."""
 
 from __future__ import annotations
 
@@ -39,10 +36,10 @@ from ._vendor.magister import (
     Magister,
     _RateLimitReached,
 )
-from .core import MAGISTER_CATEGORIES, TIMEZONE, Record, SectionStatus, Snapshot
+from .core import CALENDAR_CATEGORIES, CATEGORIES, TIMEZONE, Record, SectionStatus, Snapshot
 from .magister_session import MagisterSession, school_host
 
-CALENDAR_SCOPE = frozenset(MAGISTER_CATEGORIES)
+CALENDAR_SCOPE = frozenset(CALENDAR_CATEGORIES)
 _MAX_RESPONSE = 1_048_576
 _MAX_ITEMS = 400
 _IDENTIFIER = re.compile(r"[1-9][0-9]{0,17}")
@@ -343,8 +340,10 @@ def _source_id(value: object) -> str:
     return result
 
 
-def _rows(payload: dict[str, Any], *, maximum: int = _MAX_ITEMS) -> list[dict[str, Any]]:
-    items = payload.get("Items")
+def _rows(
+    payload: dict[str, Any], *, maximum: int = _MAX_ITEMS, key: str = "Items"
+) -> list[dict[str, Any]]:
+    items = payload.get(key)
     if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         raise MagisterProblem("malformed")
     total = payload.get("TotalCount", payload.get("totalCount"))
@@ -353,6 +352,8 @@ def _rows(payload: dict[str, Any], *, maximum: int = _MAX_ITEMS) -> list[dict[st
     if (
         len(items) > maximum
         or payload.get("NextLink")
+        or payload.get("nextLink")
+        or payload.get("@odata.nextLink")
         or payload.get("next")
         or (total is not None and total > len(items))
     ):
@@ -361,7 +362,7 @@ def _rows(payload: dict[str, Any], *, maximum: int = _MAX_ITEMS) -> list[dict[st
 
 
 class MagisterSource:
-    """Discover the parent's children, then request exact approved calendar scopes."""
+    """Discover the parent's children, then request the approved child scopes."""
 
     def __init__(
         self,
@@ -445,32 +446,73 @@ class MagisterSource:
         granted = collection.get(student_id, frozenset())
         allowed = categories & granted
         results = {category: Snapshot("denied") for category in categories - allowed}
-        results.update({category: Snapshot("unsupported") for category in allowed - CALENDAR_SCOPE})
-        requested = allowed & CALENDAR_SCOPE
+        requested = allowed & set(CATEGORIES)
+        results.update({category: Snapshot("unsupported") for category in allowed - requested})
         if not requested:
             return results
         if self._auth_required or self._clock() >= self._session.expires_at:
             self._children.clear()
             self._auth_required = True
             return results | {category: Snapshot("auth_required") for category in requested}
-        if source_id is None or not CALENDAR_SCOPE <= granted:
+        if source_id is None:
             return results | {category: Snapshot("denied") for category in requested}
         if not 1 <= (end - start).days <= 31:
             return results | {category: Snapshot("invalid_input") for category in requested}
 
-        # The source query uses inclusive calendar dates; our domain end is exclusive.
-        params = {"van": start.isoformat(), "tot": (end - timedelta(days=1)).isoformat()}
+        calendar = requested & CALENDAR_SCOPE
+        if calendar:
+            if CALENDAR_SCOPE <= granted:
+                results.update(
+                    self._calendar_snapshots(student_id, source_id, calendar, start, end, authorize)
+                )
+            else:
+                results.update({category: Snapshot("denied") for category in calendar})
+        extras = requested - CALENDAR_SCOPE
+        for category in sorted(extras):
+            stopped = next(
+                (
+                    section
+                    for section in results.values()
+                    if section.status in ("auth_required", "rate_limited")
+                ),
+                None,
+            )
+            if stopped is not None:
+                results[category] = stopped
+                continue
+            try:
+                results[category] = self._extra_snapshot(
+                    student_id, source_id, category, start, end, authorize
+                )
+            except MagisterProblem as error:
+                results[category] = Snapshot(
+                    error.status, retry_after_seconds=error.retry_after_seconds
+                )
+            except (ValueError, OverflowError):
+                results[category] = Snapshot("malformed")
+        return results
+
+    def _calendar_snapshots(
+        self,
+        student_id: str,
+        source_id: str,
+        requested: Set[str],
+        start: date,
+        end: date,
+        authorize: Callable[[], bool],
+    ) -> dict[str, Snapshot]:
+        params = _dates(start, end)
         path = ("personen", source_id)
         if not authorize():
-            return results | {category: Snapshot("denied") for category in requested}
+            return dict.fromkeys(requested, Snapshot("denied"))
         try:
             rows = _rows(self._get(*path, "afspraken", query=params))
         except MagisterProblem as error:
-            return results | {
-                category: Snapshot(error.status, retry_after_seconds=error.retry_after_seconds)
-                for category in requested
-            }
+            return dict.fromkeys(
+                requested, Snapshot(error.status, retry_after_seconds=error.retry_after_seconds)
+            )
 
+        results: dict[str, Snapshot] = {}
         changes: list[dict[str, Any]] = []
         if "schedule" in requested:
             if not authorize():
@@ -493,6 +535,167 @@ class MagisterSource:
             except MagisterProblem as error:
                 results[category] = Snapshot(error.status)
         return results
+
+    def _extra_snapshot(
+        self,
+        student_id: str,
+        source_id: str,
+        category: str,
+        start: date,
+        end: date,
+        authorize: Callable[[], bool],
+    ) -> Snapshot:
+        def get(*path: str, query: Mapping[str, str] | None = None) -> dict[str, Any]:
+            if not authorize():
+                raise MagisterProblem("denied")
+            return self._get(*path, query=query)
+
+        today = self._clock().astimezone(TIMEZONE).date()
+        person = ("personen", source_id)
+        if category == "grades":
+            enrollments = _rows(get(*person, "aanmeldingen"), maximum=32)
+            active = sorted(
+                (opened, closed, _source_id(row.get("Id")), _plain(row.get("Lesperiode"), 40))
+                for row in enrollments
+                if (opened := _source_day(row.get("Start")))
+                <= today
+                <= (closed := _source_day(row.get("Einde")))
+            )
+            if not active:
+                return Snapshot("unsupported")
+            first, _, enrollment, period = active[-1]
+            if len(active) > 1 and active[-2][0] == first:
+                return Snapshot("partial")
+            last = today + timedelta(days=1)
+            rows = _rows(get("aanmeldingen", enrollment, "cijfers"), key="items")
+            grades = []
+            for row in rows:
+                record = self._grade_record(student_id, enrollment, period, row, first, last)
+                if record is not None:
+                    grades.append(record)
+            return Snapshot("ok", grades, coverage=(first, last))
+
+        if category == "study_guides":
+            path = ("leerlingen", source_id, "studiewijzers")
+            deadline = monotonic() + 15
+            guides = _rows(get(*path), maximum=24)
+            end = today + timedelta(days=366)
+            records: list[Record] = []
+            for guide in guides:
+                if monotonic() >= deadline:
+                    return Snapshot("unavailable")
+                identifier = _source_id(guide.get("Id"))
+                detail = get(*path, identifier)
+                first = _source_day(detail.get("Van"))
+                last = _source_day(detail.get("TotEnMet"))
+                if last < first:
+                    raise ValueError("Invalid study guide dates")
+                if not start <= last < end:
+                    continue
+                parts = _rows(_object(detail.get("Onderdelen")), maximum=100)
+                description = " ".join(
+                    text
+                    for part in parts
+                    for text in (
+                        _plain(part.get("Titel"), 160),
+                        _plain(part.get("Omschrijving"), 1000),
+                    )
+                    if text
+                )
+                records.append(
+                    {
+                        "id": self._id(category, student_id, identifier),
+                        "date": last.isoformat(),
+                        "subject": _subject(detail) if "Vak" in detail else _subject(guide),
+                        "period": f"{first.isoformat()} to {last.isoformat()}",
+                        "title": _plain(detail.get("Titel"), 160) or "Study guide",
+                        "description": description[:1000],
+                    }
+                )
+            return Snapshot("ok", records, coverage=(start, end))
+
+        endpoint = "opdrachten"
+        params = None
+        if category == "attendance":
+            endpoint = "absenties"
+            end = min(end, today + timedelta(days=1))
+            if start >= end:
+                return Snapshot("invalid_input")
+            params = _dates(start, end)
+        records = []
+        for row in _rows(get(*person, endpoint, query=params)):
+            if category == "attendance":
+                day = _source_day(row.get("Start"))
+                if not start <= day < end:
+                    continue
+                record = {
+                    "subject": _subject(_object(row.get("Afspraak"))),
+                    "status": "late" if str(row.get("Code", "")).casefold() == "tl" else "absent",
+                }
+            else:
+                due = _optional_time(row.get("InleverenVoor"))
+                if due is None:
+                    continue
+                day = due.astimezone(TIMEZONE).date()
+                if not start <= day < end:
+                    continue
+                record = {
+                    "subject": _subject(row),
+                    "title": _plain(row.get("Titel"), 160) or "Assignment",
+                    "due_at": due.isoformat(),
+                    "status": _assignment_status(row),
+                }
+            record.update(
+                id=self._id(category, student_id, _source_id(row.get("Id"))),
+                date=day.isoformat(),
+            )
+            records.append(record)
+        return Snapshot("ok", records, coverage=(start, end))
+
+    def _grade_record(
+        self,
+        student_id: str,
+        enrollment: str,
+        period: str,
+        row: dict[str, Any],
+        first: date,
+        last: date,
+    ) -> Record | None:
+        mark = _plain(row.get("waarde"), 24)
+        numeric_mark = _number(mark)
+        value = _number(row.get("cijferGetal"))
+        if numeric_mark is not None:
+            value = numeric_mark
+        elif mark and value == 0:
+            value = None
+        if not mark and value is None:
+            return None
+        day = _source_day(row.get("ingevoerdOp"))
+        if not first <= day < last:
+            return None
+        column = _object(row.get("kolom"))
+        name = _plain(column.get("naam"), 80)
+        identifier = row.get("id") or row.get("cijferId") or column.get("id")
+        key = _source_id(identifier) if identifier is not None else name
+        if not key:
+            raise ValueError("Missing grade identifier")
+        subject = _object(row.get("vak"))
+        prefix = re.match(r"[a-z]+", name, re.IGNORECASE)
+        counts = row.get("teltMee")
+        return {
+            "id": self._id("grade", student_id, enrollment, key),
+            "date": day.isoformat(),
+            "subject": _plain(subject.get("omschrijving") or subject.get("code"), 80)
+            or (prefix.group().lower() if prefix else "Unknown subject"),
+            "period": _plain(_object(column.get("periode")).get("code"), 40)
+            or period
+            or "Current school year",
+            "grade": value,
+            "mark": mark or None,
+            "scale_max": None,
+            "weight": _number(column.get("weegfactor")),
+            "counts_toward_average": counts if isinstance(counts, bool) else None,
+        }
 
     def _calendar_records(
         self,
@@ -580,6 +783,56 @@ class MagisterSource:
         return tuple(records.values())
 
 
+def _dates(start: date, end: date) -> dict[str, str]:
+    # Magister date queries use an inclusive end.
+    return {"van": start.isoformat(), "tot": (end - timedelta(days=1)).isoformat()}
+
+
+def _object(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _source_day(value: object) -> date:
+    if not isinstance(value, str):
+        raise ValueError("Missing source date")
+    if "T" not in value:
+        return date.fromisoformat(value)
+    instant = datetime.fromisoformat(value)
+    return (
+        instant.astimezone(TIMEZONE).date() if instant.utcoffset() is not None else instant.date()
+    )
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+(?:[,.][0-9]+)?", value.strip()):
+        value = float(value.replace(",", "."))
+    if isinstance(value, (float, int)) and not isinstance(value, bool) and 0 <= value <= 1_000_000:
+        return float(value)
+    return None
+
+
+def _optional_time(value: object) -> datetime | None:
+    if value in (None, "") or (isinstance(value, str) and value.startswith("0001-01-01")):
+        return None
+    return _time(value)
+
+
+def _assignment_status(row: dict[str, Any]) -> str:
+    if row.get("OpnieuwInleveren") is True and row.get("Afgesloten") is not True:
+        return "open"
+    if _optional_time(row.get("BeoordeeldOp")) is not None:
+        return "graded"
+    if row.get("Afgesloten") is True:
+        return "closed"
+    if _optional_time(row.get("IngeleverdOp")) is not None:
+        return "submitted"
+    if row.get("MagInleveren") is True or (
+        row.get("MagInleveren") is not False and "IngeleverdOp" in row
+    ):
+        return "open"
+    return "unknown"
+
+
 def _time(value: object) -> datetime:
     if not isinstance(value, str):
         raise ValueError("Missing calendar time")
@@ -623,7 +876,9 @@ def _plain(value: object, limit: int) -> str:
 
 def _subject(row: dict[str, Any]) -> str:
     direct = row.get("Vak")
-    if isinstance(direct, dict) and (name := _plain(direct.get("Naam"), 80)):
+    if isinstance(direct, dict):
+        direct = direct.get("Naam")
+    if name := _plain(direct, 80):
         return name
     subjects = row.get("Vakken")
     if isinstance(subjects, list):
