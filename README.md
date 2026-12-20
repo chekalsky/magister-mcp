@@ -34,6 +34,12 @@ Magister MCP gives MCP-compatible assistants eleven read-only tools for a parent
 
 All educational operations are read-only. MCP calls use the cache; scheduled refreshes contact Magister. The local admin page provides a seven-day preview and a manual refresh button.
 
+## Disclaimer
+
+Magister MCP is an independent, unofficial project. It is not affiliated with, endorsed by, or supported by Magister or its provider. Magister and other referenced product names and trademarks belong to their respective owners.
+
+Use this software at your own risk and in accordance with Magister's terms of use and your school's policies.
+
 ## Quick start
 
 **Choose your installation:** follow the Docker Compose steps below, or use the [ZimaOS App Center instructions](#zimaos-installation) for a Zima NAS.
@@ -434,12 +440,6 @@ Tests use invented records and simulated Magister responses.
 ## Project status
 
 The operator reports the existing installation is working. The [release workflow](https://github.com/chekalsky/magister-mcp/actions/workflows/publish-image.yml) runs synthetic tests, Compose validation, builds and smoke tests on AMD64 and ARM64 before publishing. Stable version tags also publish `:latest`; prereleases publish only their version tag. Additional client configurations are based on their documented transports and have not yet been verified end to end with live accounts.
-
-## Disclaimer
-
-Magister MCP is an independent, unofficial project. It is not affiliated with, endorsed by, or supported by Magister or its provider. Magister and other referenced product names and trademarks belong to their respective owners.
-
-Use this software at your own risk and in accordance with Magister's terms of use and your school's policies.
 
 ## License
 
