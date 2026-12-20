@@ -29,10 +29,13 @@ from .magister_session import (
 from .magister_source import MagisterProblem, MagisterSource, sign_in
 
 LOG = logging.getLogger("uvicorn.error")
-Status = Literal["ready", "auth_required", "configuration_error", "unavailable", "rate_limited"]
+Status = Literal[
+    "ready", "auth_required", "configuration_error", "protocol_error", "unavailable", "rate_limited"
+]
 FAILURES = {
     "auth_required": "Magister session needs operator attention. Update credentials or complete sign-in.",
     "configuration_error": "Magister session configuration failed. Check the school and credentials in Compose.",
+    "protocol_error": "Magister login protocol is unsupported. Update the application and restart it.",
     "unavailable": "Magister session temporarily unavailable. The application will retry.",
     "rate_limited": "Magister session rate-limited. The application will retry later.",
 }
@@ -135,6 +138,8 @@ def _run_attempt() -> Attempt:
         store = Store(state / "cache.sqlite3")
         return refresh_magister(store, state / "magister-session.json", credentials)
     except MagisterProblem as error:
+        if error.status == "unsupported":
+            return Attempt("protocol_error")
         if error.status in ("unavailable", "rate_limited", "auth_required"):
             return Attempt(error.status, error.retry_after_seconds or 0)
         return Attempt("configuration_error")
@@ -261,6 +266,9 @@ async def maintain(store: Store, refresh: asyncio.Event) -> None:
                 return
             if result.status == "configuration_error":
                 await asyncio.to_thread(store.set_source_state, "unconfigured")
+                return
+            if result.status == "protocol_error":
+                await asyncio.to_thread(store.set_source_state, "degraded")
                 return
             await asyncio.to_thread(store.set_source_state, "degraded")
             await asyncio.sleep(max(backoff, result.seconds))

@@ -33,6 +33,7 @@ from ._vendor.magister import (
     AFSPRAAK_INFO_TYPE,
     AFSPRAAK_TYPE,
     SESSION_EXPIRED_RESPONSES,
+    AuthCodeError,
     Magister,
     _RateLimitReached,
 )
@@ -173,6 +174,13 @@ class _AccountTransport(Magister):
             with response:
                 status = response.code
                 if status in (400, 401, 403):
+                    raw = _bounded_body(response, deadline)
+                    try:
+                        error = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        error = None
+                    if isinstance(error, dict) and error.get("error") == "AuthCodeValidation":
+                        raise AuthCodeError
                     raise MagisterProblem("auth_required")
                 if status == 429:
                     raise MagisterProblem(
@@ -234,6 +242,8 @@ def sign_in(
         return MagisterSession(school, token, _expiry(client.login_response, token, clock()))
     except _RateLimitReached as error:
         raise MagisterProblem("rate_limited", error.seconds) from None
+    except AuthCodeError:
+        raise MagisterProblem("unsupported") from None
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
         raise MagisterProblem("malformed") from None
 

@@ -1,16 +1,16 @@
 {
-  "retrieved_on": "2026-12-04",
+  "retrieved_on": "2026-12-20",
   "files": {
     "magister.py": {
       "repository": "OdynBrouwer/magister-school-integration",
-      "commit": "684bc963896dd91b8245a02b7e657b616582cf98",
+      "commit": "03b19a554dff5bbec8f9ccf3e5358b4342d77105",
       "path": "custom_components/magister_school/script/magister.py",
-      "sha256": "ca76f0064eaae740ed032308182db6349af8c45a83a9893783707475101161a8",
-      "installed_sha256": "78e1a36ebcbb045bc49244be00a8bb9d54768750f7bd750491ff9adddcfae982"
+      "sha256": "cfa4eb648316e2c8ea9d4e715ade2ac484a8e94c2690b55e78966602c5e79de7",
+      "installed_sha256": "c738838148f3f059658d46fc16a5fc05b0b3a4acc1257801f1b081565b846370"
     },
     "LICENSE.odynbrouwer": {
       "repository": "OdynBrouwer/magister-school-integration",
-      "commit": "684bc963896dd91b8245a02b7e657b616582cf98",
+      "commit": "03b19a554dff5bbec8f9ccf3e5358b4342d77105",
       "path": "LICENSE",
       "sha256": "8d2741ee657f8d463f7e1490646c8853fed268370db8d93053cc54544d82fbef"
     },

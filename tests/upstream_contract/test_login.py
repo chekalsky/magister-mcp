@@ -11,7 +11,7 @@ from urllib.response import addinfourl
 
 import pytest
 
-from magister_mcp import magister_probe
+from magister_mcp import magister_auto, magister_probe
 from magister_mcp.magister_session import MagisterSession, load_session
 from magister_mcp.magister_source import MagisterProblem, sign_in
 
@@ -31,6 +31,10 @@ class LoginHTTPS(HTTPSHandler):
         challenge="soft-token",
         selector=None,
         password_redirect=False,
+        bundle=b'(n=["1234"],["0"].map',
+        authcode="1234",
+        challenge_errors=None,
+        error_status=200,
     ):
         super().__init__()
         self.calls = []
@@ -40,6 +44,10 @@ class LoginHTTPS(HTTPSHandler):
         self.challenge = challenge
         self.selector = selector
         self.password_redirect = password_redirect
+        self.bundle = bundle
+        self.authcode = authcode
+        self.challenge_errors = challenge_errors or {}
+        self.error_status = error_status
 
     def https_open(self, request):
         url = urlsplit(request.full_url)
@@ -75,7 +83,7 @@ class LoginHTTPS(HTTPSHandler):
                     headers["Set-Cookie"] = "XSRF-TOKEN=fixture-xsrf; Path=/; Secure"
                     payload = b'<script src="js/account-demo.js"></script>'
                 case "/js/account-demo.js":
-                    payload = b'(n=["1234"],["0"].map'
+                    payload = self.bundle
                 case "/challenges/current":
                     payload = {"action": "username"}
                 case "/challenges/username":
@@ -123,9 +131,13 @@ class LoginHTTPS(HTTPSHandler):
                 case _:
                     pytest.fail("Unexpected auth request")
             if url.path.startswith("/challenges/"):
+                if error := self.challenge_errors.get(url.path):
+                    payload = {"error": error}
+                    status = self.error_status
                 assert method == "POST"
                 content = json.loads(request.data)
                 assert content["sessionId"] == "fixture"
+                assert content["authCode"] == self.authcode
                 assert request.get_header("X-xsrf-token") == "fixture-xsrf"
                 assert "fixture-xsrf" in request.get_header("Cookie")
                 if url.path in (
@@ -161,6 +173,91 @@ def test_sign_in_with_mfa_and_exact_account_match(capsys) -> None:
     again = LoginHTTPS(challenge=None)
     attempt(again, code=lambda: pytest.fail("MFA was not requested"))
     assert (again.state, again.nonce) != (handler.state, handler.nonce)
+
+
+@pytest.mark.parametrize("challenge", [None, "soft-token"])
+@pytest.mark.parametrize(
+    ("bundle", "authcode"),
+    [
+        (b'(n=["1111","2222"],["1","0"].map', "22221111"),
+        (
+            b"a=`1111`;b=`2222`;function f(){let e=[a,b];"
+            b"return[`1`,`0`].map(t=>e[parseInt(t)||0]).join(``)}",
+            "22221111",
+        ),
+        (
+            b"$a=\"1111\";var b='2222';function f(){let $e=[$a,b];"
+            b'return["0",\'1\'].map($t=>$e[parseInt($t)||0]).join("")}',
+            "11112222",
+        ),
+    ],
+)
+def test_login_bundle_formats_reach_verified_callback(bundle, authcode, challenge, capsys) -> None:
+    handler = LoginHTTPS(bundle=bundle, authcode=authcode, challenge=challenge)
+    session = attempt(handler)
+    assert session.access_token == TOKEN
+    assert session.expires_at == NOW + timedelta(minutes=10)
+    assert ("POST", AUTH, "/challenges/password") in handler.calls
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    "bundle",
+    [
+        b"unsupported-bundle",
+        b'(n=["1111"],["1"].map',
+        b"a=`1111`;let e=[missing];return[`0`].map(t=>e[parseInt(t)||0]).join(``)",
+        b"a=`1111`;a=`2222`;let e=[a];return[`0`].map(t=>e[parseInt(t)||0]).join(``)",
+        b"a=`1111`;let e=[a];return[`0`].map(t=>other[t]).join(``)",
+    ],
+)
+def test_unknown_login_bundle_stops_before_challenges(bundle, capsys) -> None:
+    handler = LoginHTTPS(bundle=bundle)
+    with pytest.raises(MagisterProblem, match="^unsupported$"):
+        attempt(handler)
+    assert all(not path.startswith("/challenges/") for _, _, path in handler.calls)
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("endpoint", ["current", "username"])
+@pytest.mark.parametrize("error_status", [200, 400])
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [("AuthCodeValidation", "unsupported"), ("InvalidCredentials", "auth_required")],
+)
+def test_login_code_rejection_is_distinct_from_bad_credentials(
+    endpoint, error_status, error, outcome, capsys
+):
+    path = f"/challenges/{endpoint}"
+    handler = LoginHTTPS(challenge_errors={path: error}, error_status=error_status)
+    with pytest.raises(MagisterProblem, match=f"^{outcome}$"):
+        attempt(handler)
+    assert handler.calls[-1] == ("POST", AUTH, path)
+    assert all(call[2] != "/challenges/password" for call in handler.calls)
+    assert capsys.readouterr() == ("", "")
+
+
+def test_unsupported_login_protocol_is_a_bounded_worker_result(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MAGISTER_SCHOOL", "demo-school")
+    monkeypatch.setenv("MAGISTER_USERNAME", USER)
+    monkeypatch.setenv("MAGISTER_PASSWORD", PASSWORD)
+    monkeypatch.setenv("MAGISTER_STATE_DIR", str(tmp_path))
+    handler = LoginHTTPS(challenge_errors={"/challenges/current": "AuthCodeValidation"})
+
+    def refresh(store, session_file, credentials):
+        return magister_auto.ensure_session(
+            session_file,
+            credentials,
+            verify_saved=True,
+            login=lambda *args: attempt(handler),
+            verify=lambda session: pytest.fail("Rejected login must not verify an account"),
+        )
+
+    monkeypatch.setattr(magister_auto, "refresh_magister", refresh)
+    assert magister_auto._run_attempt() == magister_auto.Attempt("protocol_error")
+    assert not (tmp_path / "magister-session.json").exists()
+    assert handler.calls[-1] == ("POST", AUTH, "/challenges/current")
+    assert capsys.readouterr() == ("", "")
 
 
 @pytest.mark.parametrize(

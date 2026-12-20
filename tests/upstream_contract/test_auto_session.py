@@ -160,3 +160,23 @@ def test_missing_credentials_is_a_bounded_worker_result(tmp_path: Path, monkeypa
     monkeypatch.setenv("MAGISTER_PASSWORD", "")
     monkeypatch.setenv("MAGISTER_STATE_DIR", str(tmp_path))
     assert asyncio.run(magister_auto._attempt()) == Attempt("configuration_error")
+
+
+def test_worker_stops_with_update_guidance_on_protocol_failure(tmp_path, monkeypatch, caplog):
+    calls = []
+
+    async def attempt():
+        calls.append(1)
+        return Attempt("protocol_error")
+
+    async def sleep(delay):
+        pytest.fail("An unsupported login protocol must not retry")
+
+    monkeypatch.setattr(magister_auto, "_attempt", attempt)
+    monkeypatch.setattr(magister_auto.asyncio, "sleep", sleep)
+    store = Store(tmp_path / "cache.sqlite3")
+    asyncio.run(magister_auto.maintain(store, asyncio.Event()))
+    assert calls == [1]
+    assert store.admin_state()["source_state"] == "degraded"
+    assert "Update the application and restart it" in caplog.text
+    assert "credentials" not in caplog.text
