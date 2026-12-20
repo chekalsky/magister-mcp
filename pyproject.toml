@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "magister-mcp"
-version = "0.1.0rc4"
+version = "0.2.0"
 description = "Self-hosted, cache-first educational MCP server"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"

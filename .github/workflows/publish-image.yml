@@ -37,8 +37,12 @@ jobs:
       - name: Publish and check both platforms
         run: |
           github_image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image_tags=(--tag "$github_image:$GITHUB_REF_NAME")
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            image_tags+=(--tag "$github_image:latest")
+          fi
           docker buildx build --platform linux/amd64,linux/arm64 --push \
-            --tag "$github_image:$GITHUB_REF_NAME" \
+            "${image_tags[@]}" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=${GITHUB_REF_NAME#v}" \
@@ -50,3 +54,6 @@ jobs:
             index("amd64") != null and index("arm64") != null
           ' >/dev/null
           printf 'Image `%s:%s@%s`\n' "$github_image" "$GITHUB_REF_NAME" "$image_digest" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Stable alias `%s:latest`\n' "$github_image" >> "$GITHUB_STEP_SUMMARY"
+          fi

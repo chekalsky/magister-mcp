@@ -29,8 +29,9 @@ def short_socket() -> Iterator[Path]:
 
 
 @pytest.mark.parametrize("configured_password", [None, "fixture-password-é"])
+@pytest.mark.parametrize("transport", ["unix", "http"])
 def test_fresh_installation_bootstraps_an_empty_install(
-    tmp_path: Path, short_socket: Path, configured_password: str | None
+    tmp_path: Path, short_socket: Path, configured_password: str | None, transport: str
 ) -> None:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -42,8 +43,18 @@ def test_fresh_installation_bootstraps_an_empty_install(
     env.update(
         MAGISTER_STATE_DIR=str(state),
         MAGISTER_ADMIN_PORT=str(port),
-        MAGISTER_MCP_UDS=str(uds),
     )
+    if transport == "unix":
+        env["MAGISTER_MCP_UDS"] = str(uds)
+        mcp_origin = "http://localhost"
+        mcp_transport = httpx.HTTPTransport(uds=str(uds))
+    else:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            mcp_port = listener.getsockname()[1]
+        env["MAGISTER_MCP_PORT"] = str(mcp_port)
+        mcp_origin = f"http://127.0.0.1:{mcp_port}"
+        mcp_transport = httpx.HTTPTransport()
     if configured_password is not None:
         env["MAGISTER_ADMIN_PASSWORD"] = configured_password
     password = configured_password or "admin"
@@ -57,8 +68,8 @@ def test_fresh_installation_bootstraps_an_empty_install(
             with (
                 httpx.Client(base_url=origin, trust_env=False, timeout=1) as admin,
                 httpx.Client(
-                    base_url="http://localhost",
-                    transport=httpx.HTTPTransport(uds=str(uds)),
+                    base_url=mcp_origin,
+                    transport=mcp_transport,
                     headers={"Accept": "application/json, text/event-stream"},
                     timeout=1,
                 ) as mcp,
@@ -66,7 +77,10 @@ def test_fresh_installation_bootstraps_an_empty_install(
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline and app.poll() is None:
                     try:
-                        ready = admin.get("/").status_code == 200 and uds.is_socket()
+                        ready = (
+                            admin.get("/").status_code == 200
+                            and mcp.post("/mcp").status_code == 401
+                        )
                     except httpx.TransportError:
                         ready = False
                     if ready:
